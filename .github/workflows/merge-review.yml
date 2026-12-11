@@ -1,0 +1,130 @@
+name: Merge Review
+
+# Mirrors a review workflow that writes only after a PR merges. Open PRs only report.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize, edited, closed]
+    branches: [main]
+    paths:
+      - 'watched/**'
+      - '.github/workflows/merge-review.yml'
+      - 'scripts/review.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.user.type != 'Bot' && (
+        github.event.pull_request.merged == true || (
+          github.event.pull_request.state == 'open' &&
+          github.event.pull_request.draft == false
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check the owner is set
+        env:
+          OWNER_ID: ${{ vars.OWNER_ID }}
+        run: |
+          if [ -z "$OWNER_ID" ]; then
+            echo "::notice::Report only: the OWNER_ID variable is not set."
+          fi
+
+      # An open PR's test merge commit, or the squash commit a merged PR landed as: either way the
+      # first parent is main, so HEAD^1..HEAD is what the PR changes.
+      - name: Check out code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || '' }}
+          fetch-depth: 2
+
+      - name: Set up workspace
+        timeout-minutes: 4
+        run: echo "Stands in for the workspace setup."
+
+      - name: Review the PR
+        id: review
+        timeout-minutes: 5
+        shell: bash
+        env:
+          OWNER_ID: ${{ vars.OWNER_ID }}
+        run: |
+          bash scripts/review.sh "$RUNNER_TEMP/merge-review-comment.md" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Write a failure note for the merged PR
+        if: >-
+          failure() &&
+          github.event.action == 'closed' &&
+          github.event.pull_request.merged == true &&
+          vars.OWNER_ID != ''
+        env:
+          COMMENT_FILE: ${{ runner.temp }}/merge-review-comment.md
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          printf '%s\n%s\n\n%s\n' '<!-- merge-review -->' '<!-- merge-review:failed -->' \
+            "**Merge review:** this check failed after the PR merged. [Re-run the check]($RUN_URL) to try again." \
+            > "$COMMENT_FILE"
+
+      - name: Post or update the PR comment
+        if: ${{ !cancelled() }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          COMMENT_FILE: ${{ runner.temp }}/merge-review-comment.md
+          MERGED: ${{ github.event.pull_request.merged }}
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const FAILED = '<!-- merge-review:failed -->';
+            const body = fs.existsSync(process.env.COMMENT_FILE)
+              ? fs.readFileSync(process.env.COMMENT_FILE, 'utf8')
+              : null;
+            const passedAfterMerge =
+              process.env.MERGED === 'true' && process.env.REVIEW_OUTCOME === 'success';
+            if (body === null && !passedAfterMerge) {
+              return;
+            }
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (comment) =>
+                comment.user?.login === 'github-actions[bot]' &&
+                comment.body?.startsWith('<!-- merge-review -->')
+            );
+            if (body === null) {
+              if (existing?.body.includes(FAILED)) {
+                await github.rest.issues.deleteComment({
+                  ...context.repo,
+                  comment_id: existing.id,
+                });
+              }
+            } else if (!existing) {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            } else if (
+              existing.body !== body &&
+              (!body.includes(FAILED) || existing.body.includes(FAILED))
+            ) {
+              await github.rest.issues.updateComment({
+                ...context.repo,
+                comment_id: existing.id,
+                body,
+              });
+            }
